@@ -1,9 +1,6 @@
 use serde::Deserialize;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Debug, Deserialize)]
 struct ClaudeCredentialsFile {
@@ -68,10 +65,7 @@ pub fn read_claude_auth() -> Option<ClaudeAuth> {
 
     let mut candidates = Vec::new();
 
-    if let Some(p) = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .map(|p| p.join(".credentials.json"))
-    {
+    if let Some(p) = claude_config_dir().map(|dir| dir.join(".credentials.json")) {
         if p.exists() {
             candidates.push(p);
         }
@@ -83,15 +77,12 @@ pub fn read_claude_auth() -> Option<ClaudeAuth> {
     }
     candidates.extend(wsl_credential_paths(".claude", ".credentials.json"));
 
-    if let Some(token) = read_best_claude_token_from(&candidates) {
-        return Some(ClaudeAuth::BearerToken(token));
-    }
+    read_best_claude_token_from(&candidates).map(ClaudeAuth::BearerToken)
+}
 
-    if refresh_claude_token_via_cli() {
-        return read_best_claude_token_from(&candidates).map(ClaudeAuth::BearerToken);
-    }
-
-    None
+fn claude_config_dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR")?);
+    crate::storage::external_path(dir).ok()
 }
 
 fn uses_claude_cloud_provider() -> bool {
@@ -185,13 +176,4 @@ fn wsl_credential_paths(config_dir: &str, file_name: &str) -> Vec<PathBuf> {
         }
     }
     paths
-}
-
-fn refresh_claude_token_via_cli() -> bool {
-    std::process::Command::new("claude")
-        .args(["-p", "say hi", "--max-turns", "1"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
 }

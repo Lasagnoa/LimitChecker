@@ -3,20 +3,27 @@
 mod credentials;
 mod poller;
 mod settings;
+mod storage;
 
 use poller::{SharedUsageInfo, UsageInfo};
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_POLL_DONE: u32 = WM_USER + 2;
+const WM_STORAGE_ERROR: u32 = WM_USER + 3;
 const TIMER_POLL: usize = 1;
 const TIMER_COUNTDOWN: usize = 2;
 const TIMER_HOVER_CHECK: usize = 3;
@@ -41,6 +48,8 @@ pub static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// status.json をポーリングのたびに書き出すかどうか (右クリックメニューでトグル)
 pub static STATUS_JSON_ENABLED: AtomicBool = AtomicBool::new(true);
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+static STORAGE_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ONCE_STORAGE_FAILED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static LAST_TRAY_MOUSEMOVE_MS: AtomicU64 = AtomicU64::new(0);
 static CLICK_CURSOR_X: AtomicUsize = AtomicUsize::new(0);
@@ -179,22 +188,6 @@ fn tr(id: TextId) -> &'static str {
     }
 }
 
-fn exe_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn find_icon_path() -> Option<String> {
-    let exe_ico = exe_dir().join("icon.ico");
-    if exe_ico.exists() {
-        return Some(exe_ico.to_string_lossy().to_string());
-    }
-    None
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -210,9 +203,13 @@ fn run_once_and_exit() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
+    if let Err(error) = poller::configure_custom_ca() {
+        report_once_storage_error(&error);
+        std::process::exit(1);
+    }
 
     // --once でも常駐側と同じ設定を尊重する
-    let s = settings::load();
+    let s = load_settings(true);
     LOG_ENABLED.store(s.log_enabled, Ordering::SeqCst);
     STATUS_JSON_ENABLED.store(s.status_json_enabled, Ordering::SeqCst);
 
@@ -224,22 +221,76 @@ fn run_once_and_exit() {
         poller::build_status_json(&info)
     };
     println!("{}", json);
+    if ONCE_STORAGE_FAILED.load(Ordering::SeqCst) {
+        std::process::exit(1);
+    }
 }
 
-/// 現在のアプリ設定をファイルに保存する
-fn save_current_settings() {
-    let s = settings::Settings {
+fn show_storage_error(hwnd: HWND, error: &str) {
+    let title = match ui_language() {
+        UiLanguage::Japanese => "LimitChecker のファイル操作に失敗しました",
+        UiLanguage::English => "LimitChecker file operation failed",
+    };
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            to_wide(error).as_ptr(),
+            to_wide(title).as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
+
+fn report_once_storage_error(error: &str) {
+    ONCE_STORAGE_FAILED.store(true, Ordering::SeqCst);
+    let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if stderr.is_null()
+        || stderr == INVALID_HANDLE_VALUE
+        || writeln!(std::io::stderr(), "{error}").is_err()
+    {
+        show_storage_error(std::ptr::null_mut(), error);
+    }
+}
+
+fn report_background_storage_error(error: String) {
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst) as HWND;
+    if hwnd.is_null() {
+        report_once_storage_error(&error);
+        return;
+    }
+    STORAGE_ERRORS.lock().unwrap().push(error);
+    unsafe { PostMessageW(hwnd, WM_STORAGE_ERROR, 0, 0) };
+}
+
+fn load_settings(once: bool) -> settings::Settings {
+    settings::load().unwrap_or_else(|error| {
+        if once {
+            report_once_storage_error(&error);
+        } else {
+            show_storage_error(std::ptr::null_mut(), &error);
+        }
+        settings::Settings::default()
+    })
+}
+
+fn save_setting(change: impl FnOnce(&mut settings::Settings)) -> bool {
+    let mut s = settings::Settings {
         poll_interval_ms: app().poll_interval_ms,
         log_enabled: LOG_ENABLED.load(Ordering::SeqCst),
         status_json_enabled: STATUS_JSON_ENABLED.load(Ordering::SeqCst),
     };
-    settings::save(&s);
+    change(&mut s);
+    if let Err(error) = settings::save(&s) {
+        show_storage_error(app().hwnd, &error);
+        return false;
+    }
+    true
 }
 
 fn main() {
     // --once: 1回だけ使用量を取得して JSON を標準出力に表示し終了する。
     // status.json も同時に更新する。常駐インスタンスと同居して動作可能。
-    if std::env::args().skip(1).any(|a| a == "--once") {
+    if std::env::args_os().skip(1).any(|a| a == "--once") {
         run_once_and_exit();
         return;
     }
@@ -254,8 +305,13 @@ fn main() {
         }
     }
 
+    if let Err(error) = poller::configure_custom_ca() {
+        show_storage_error(std::ptr::null_mut(), &error);
+        return;
+    }
+
     // 設定ファイルのロード
-    let s = settings::load();
+    let s = load_settings(false);
     LOG_ENABLED.store(s.log_enabled, Ordering::SeqCst);
     STATUS_JSON_ENABLED.store(s.status_json_enabled, Ordering::SeqCst);
 
@@ -364,8 +420,13 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uCallbackMessage = WM_TRAYICON;
 
     let mut hicon: HICON = std::ptr::null_mut();
-    if let Some(ref path) = find_icon_path() {
-        let wide = to_wide(path);
+    if let Ok(dir) = storage::exe_dir() {
+        let wide: Vec<u16> = dir
+            .join("icon.ico")
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
         let h = LoadImageW(
             std::ptr::null_mut(),
             wide.as_ptr(),
@@ -675,11 +736,13 @@ unsafe fn do_refresh() {
 }
 
 unsafe fn set_poll_interval(ms: u32) {
+    if !save_setting(|s| s.poll_interval_ms = ms) {
+        return;
+    }
     app().poll_interval_ms = ms;
     let hwnd = app().hwnd;
     KillTimer(hwnd, TIMER_POLL);
     SetTimer(hwnd, TIMER_POLL, ms, None);
-    save_current_settings();
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -738,35 +801,40 @@ unsafe extern "system" fn wnd_proc(
                 IDM_INTERVAL_5 => set_poll_interval(5 * 60_000),
                 IDM_INTERVAL_15 => set_poll_interval(15 * 60_000),
                 IDM_INTERVAL_60 => set_poll_interval(60 * 60_000),
-                IDM_OPEN_CLAUDE => {
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/c", "start", "https://claude.ai"])
-                        .spawn();
-                }
-                IDM_OPEN_CODEX => {
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/c", "start", "https://chatgpt.com/"])
-                        .spawn();
+                IDM_OPEN_CLAUDE | IDM_OPEN_CODEX => {
+                    let url = if cmd == IDM_OPEN_CLAUDE {
+                        "https://claude.ai"
+                    } else {
+                        "https://chatgpt.com/"
+                    };
+                    ShellExecuteW(
+                        hwnd,
+                        std::ptr::null(),
+                        to_wide(url).as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
                 }
                 // デバッグログのON/OFFをトグル
                 IDM_LOG_TOGGLE => {
-                    let current = LOG_ENABLED.load(Ordering::SeqCst);
-                    LOG_ENABLED.store(!current, Ordering::SeqCst);
-                    save_current_settings();
+                    let next = !LOG_ENABLED.load(Ordering::SeqCst);
+                    if save_setting(|s| s.log_enabled = next) {
+                        LOG_ENABLED.store(next, Ordering::SeqCst);
+                    }
                 }
                 // status.json 書き出しのON/OFFをトグル
                 // OFFに切り替えた時は既存のstatus.jsonを掃除する (古い値が残らないように)
                 IDM_STATUS_JSON_TOGGLE => {
-                    let current = STATUS_JSON_ENABLED.load(Ordering::SeqCst);
-                    let next = !current;
-                    STATUS_JSON_ENABLED.store(next, Ordering::SeqCst);
-                    if !next {
-                        poller::delete_status_file();
-                    } else {
-                        // ONに戻した時は即座に最新値で書き出す
-                        do_refresh();
+                    let next = !STATUS_JSON_ENABLED.load(Ordering::SeqCst);
+                    if save_setting(|s| s.status_json_enabled = next) {
+                        if let Err(error) = poller::set_status_output(next) {
+                            show_storage_error(hwnd, &error);
+                        }
+                        if next {
+                            do_refresh();
+                        }
                     }
-                    save_current_settings();
                 }
                 _ => {}
             }
@@ -794,6 +862,13 @@ unsafe extern "system" fn wnd_proc(
         WM_POLL_DONE => {
             if POPUP_VISIBLE.load(Ordering::SeqCst) {
                 InvalidateRect(app().popup_hwnd, std::ptr::null(), 1);
+            }
+            0
+        }
+        WM_STORAGE_ERROR => {
+            let errors = std::mem::take(&mut *STORAGE_ERRORS.lock().unwrap());
+            if !errors.is_empty() {
+                show_storage_error(hwnd, &errors.join("\n\n"));
             }
             0
         }

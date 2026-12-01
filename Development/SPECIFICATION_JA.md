@@ -15,8 +15,8 @@ Limit Checker は、Claude と Codex のレートリミット使用状況を Win
 | UI | Win32 API / タスクトレイ常駐 |
 | Claude認証 | Claude Code の OAuth / Bearer token |
 | Codex認証 | Codex CLI が作成する `%USERPROFILE%\.codex\auth.json` |
-| 設定保存先 | `%APPDATA%\LimitChecker\settings.json` |
-| ログ | exe と同じフォルダの `limitchecker.log` |
+| 設定保存先 | exe の隣の `LimitChecker-data\settings.json` |
+| ログ | exe の隣の `LimitChecker-data\limitchecker.log` |
 
 ## 表示仕様
 
@@ -65,10 +65,11 @@ OAuth 使用量 API が失敗した場合のみ、従来どおり Messages API �
    - ログに理由を出し、前回表示を保持
 4. `CLAUDE_CODE_OAUTH_TOKEN`
    - Bearer token として使用
-5. `$CLAUDE_CONFIG_DIR\.credentials.json`
+5. `$CLAUDE_CONFIG_DIR\.credentials.json`（相対指定は exe のフォルダが基準）
 6. `%USERPROFILE%\.claude\.credentials.json`
 7. WSL環境の `.claude/.credentials.json`
-8. 有効なトークンがない場合は `claude -p "say hi" --max-turns 1` でリフレッシュを試し、同じ候補ファイルを再読込
+
+有効なトークンがない場合は、右クリックメニューの「Claude再ログイン」から認証します。LimitChecker はポーリング時に認証ファイルを読み取ります。再ログインを選択した場合の認証情報は、起動した CLI が管理します。
 
 `ANTHROPIC_AUTH_TOKEN` と `CLAUDE_CODE_OAUTH_TOKEN` は、値が `Bearer xxx` 形式でも `xxx` 形式でも扱えます。
 
@@ -173,7 +174,7 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 
 ## 設定仕様
 
-設定は `%APPDATA%\LimitChecker\settings.json` に保存します。
+設定は exe の隣の `LimitChecker-data\settings.json` に保存します。プロジェクト内の開発ビルドでは `Development\target\debug\LimitChecker-data`、`Release` の exe では `Release\LimitChecker-data` を使います。データフォルダは最初の書き込み時に作成します。設定の保存に失敗した場合はパスと原因を表示し、変更前の設定で動作を続けます。
 
 | 項目 | 内容 |
 | --- | --- |
@@ -183,7 +184,7 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 
 ## 状態ファイル仕様 (status.json)
 
-外部ツール (AIアシスタント等) から現在のレートリミット状況を読み取れるよう、ポーリングが完了するたびに `%APPDATA%\LimitChecker\status.json` を上書きします。
+外部ツール (AIアシスタント等) から現在のレートリミット状況を読み取れるよう、ポーリングが完了するたびに exe の隣の `LimitChecker-data\status.json` を更新します。
 
 | 項目 | 型 | 意味 |
 | --- | --- | --- |
@@ -205,7 +206,7 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 | `codex.weekly_pct` | number | 7日枠の使用率 |
 | `codex.weekly_resets_at` | string \| null | 7日枠のリセット時刻 |
 
-`schema_version` は2です。利用できない窓の使用率は互換性のため `0` を保持しますが、`*_available` が `false` の窓は表示・判定対象にしません。書き出しは `poll_once` の最後で行います。書き出し失敗はログにのみ出ます。
+`schema_version` は2です。利用できない窓の使用率は互換性のため `0` を保持しますが、`*_available` が `false` の窓は表示・判定対象にしません。書き出しは `poll_once` の最後で行います。JSON の書き換えには同じデータフォルダ内に一時ファイルを作り、書き込みが完了してから置き換えます。ファイル操作に失敗した場合は、GUI または `--once` の標準エラーにパスと原因を表示します。
 
 右クリックメニューの「status.json を出力」でON/OFF を切り替えられます。OFF にした時は既存の `status.json` を削除します。ON に戻した時は即時にポーリングを走らせて最新値で書き直します。`--once` も `status_json_enabled` に従いますが、標準出力への JSON は設定に関わらず常に出力します。
 
@@ -226,24 +227,29 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 | `src/poller.rs` | Claude/Codex の使用状況取得、ログ出力、時刻フォーマット |
 | `src/credentials.rs` | Claude/Codex の認証トークン読み取り |
 | `src/settings.rs` | 設定の保存と読み込み |
+| `src/storage.rs` | 実行時データのパスと JSON の書き換え |
 | `build.rs` | Windows exe アイコン埋め込み |
 
 ## ビルド
 
+Windows 用の Rust（MSVC ツールチェーン）、C/C++ ビルドツール、Windows SDK が必要です。プロジェクトルートから次を実行します。
+
 ```powershell
-cargo build --release
+Set-Location Development
+cargo build --locked --release
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+New-Item -ItemType Directory -Path ..\Release -Force | Out-Null
+Copy-Item -LiteralPath .\target\release\LimitChecker.exe -Destination ..\Release\LimitChecker.exe -ErrorAction Stop
 ```
 
-成果物:
-
-```text
-target\release\LimitChecker.exe
-```
+配布対象は `Release\LimitChecker.exe` です。既定のアイコンは exe 内に埋め込まれています。Windows x64 版の実行には Microsoft Visual C++ v14 ランタイムが必要です。
 
 ## テスト
 
+`Development` から実行します。開発版を起動する場合は `cargo build --locked` で生成した `target\debug\LimitChecker.exe` を使います。
+
 ```powershell
-cargo test
+cargo test --locked
 ```
 
 現在の主なテスト対象:
@@ -256,6 +262,7 @@ cargo test
 
 ## 注意事項
 
+- HTTPS は Rustls と同梱の信頼済みルート証明書で検証します。接続先は必要な中間証明書を提示する必要があります。組織内プロキシなどのルート証明書を追加する場合は、`LIMITCHECKER_CA_BUNDLE` に PEM ファイルを指定します。相対パスは exe のフォルダが基準です。
 - Claude の `anthropic-ratelimit-unified-*` ヘッダーは Claude Code OAuth/Bearer token 前提です。通常の `ANTHROPIC_API_KEY` ではこのアプリの5H/7D表示には使いません。
 - Codexの使用量取得は ChatGPT/Codex ログイン用の OAuth token を使うため、通常の `OPENAI_API_KEY` ではなく `.codex/auth.json` の `tokens.access_token` を使用します。
 - Claude/Codex とも、公式に公開されている安定APIだけでなく CLI の認証情報や内部向けに近い使用量API/ヘッダーに依存しています。仕様変更時は `limitchecker.log` を有効にして確認してください。

@@ -1,8 +1,11 @@
-use crate::credentials;
+use crate::{credentials, storage};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,38 +71,58 @@ impl Default for UsageInfo {
 }
 
 pub type SharedUsageInfo = Arc<Mutex<UsageInfo>>;
+static STATUS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static EXTRA_ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
 
 pub fn create_shared_info() -> SharedUsageInfo {
     Arc::new(Mutex::new(UsageInfo::default()))
 }
 
 fn write_log(message: &str) {
-    if !crate::LOG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    static ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+    if !crate::LOG_ENABLED.load(Ordering::SeqCst) {
         return;
     }
 
-    let log_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("limitchecker.log")));
-
-    if let Some(path) = log_path {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f, "[{}] {}", now, message);
+    let result = storage::access(storage::LOG, |path| {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        file.write_all(format!("[{now}] {message}\n").as_bytes())
+    });
+    if let Err(error) = result {
+        if !ERROR_REPORTED.swap(true, Ordering::SeqCst) {
+            crate::report_background_storage_error(error);
         }
+    } else {
+        ERROR_REPORTED.store(false, Ordering::SeqCst);
     }
 }
 
-fn build_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap()
+pub fn configure_custom_ca() -> Result<(), String> {
+    let Some(file) = env::var_os("LIMITCHECKER_CA_BUNDLE") else {
+        return Ok(());
+    };
+    let path = storage::external_path(file.into())
+        .map_err(|err| format!("LIMITCHECKER_CA_BUNDLE: {err}"))?;
+    let pem = fs::read(&path).map_err(|err| format!("{}\n{err}", path.display()))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|err| format!("{}\n{err}", path.display()))?;
+    if roots.is_empty() {
+        return Err(format!("{}\nNo PEM certificates found", path.display()));
+    }
+    EXTRA_ROOTS.set(roots).ok();
+    Ok(())
+}
+
+fn build_client() -> reqwest::Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
+    if let Some(roots) = EXTRA_ROOTS.get() {
+        for root in roots {
+            builder = builder.add_root_certificate(root.clone());
+        }
+    }
+    builder.build()
 }
 
 fn limitchecker_user_agent() -> String {
@@ -107,8 +130,15 @@ fn limitchecker_user_agent() -> String {
 }
 
 pub fn poll_once(shared: &SharedUsageInfo) {
-    let client = build_client();
     let previous = shared.lock().unwrap().clone();
+    let client = match build_client() {
+        Ok(client) => client,
+        Err(error) => {
+            write_log(&format!("HTTP client initialization failed: {error}"));
+            write_status_file(&previous);
+            return;
+        }
+    };
 
     // Claude: トークン種別を先に確認してから取得
     let claude_auth = credentials::read_claude_auth();
@@ -155,15 +185,6 @@ pub fn poll_once(shared: &SharedUsageInfo) {
     write_status_file(&snapshot);
 }
 
-/// 外部からも参照できる status.json のパス (%APPDATA%\LimitChecker\status.json)
-pub fn status_file_path() -> Option<PathBuf> {
-    std::env::var("APPDATA").ok().map(|appdata| {
-        PathBuf::from(appdata)
-            .join("LimitChecker")
-            .join("status.json")
-    })
-}
-
 /// UsageInfo を status.json 形式の文字列にシリアライズする
 pub fn build_status_json(info: &UsageInfo) -> String {
     let status = StatusFile {
@@ -181,34 +202,42 @@ pub fn build_status_json(info: &UsageInfo) -> String {
 /// ポーリング後に status.json をディスクへ書き出す。
 /// `STATUS_JSON_ENABLED` が false の場合は何もしない (ユーザー設定で出力OFF)。
 fn write_status_file(info: &UsageInfo) {
-    if !crate::STATUS_JSON_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+    static ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+    let _lock = STATUS_WRITE_LOCK.lock().unwrap();
+    if !crate::STATUS_JSON_ENABLED.load(Ordering::SeqCst) {
         write_log("status.json write skipped (disabled by user)");
         return;
     }
-    let Some(path) = status_file_path() else {
-        write_log("status file path unavailable (APPDATA not set)");
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let data = build_status_json(info);
-    match std::fs::write(&path, &data) {
-        Ok(_) => write_log(&format!("status.json written: {}", path.display())),
-        Err(e) => write_log(&format!("status.json write failed: {}", e)),
+    let result = storage::access(storage::STATUS, |path| {
+        storage::write_json(path, build_status_json(info).as_bytes())
+    });
+    match result {
+        Ok(()) => {
+            ERROR_REPORTED.store(false, Ordering::SeqCst);
+            write_log("status.json written");
+        }
+        Err(error) => {
+            if !ERROR_REPORTED.swap(true, Ordering::SeqCst) {
+                crate::report_background_storage_error(error);
+            }
+        }
     }
 }
 
-/// status.json を削除する。設定OFF切替時に既存ファイルを掃除する用。
-/// 存在しない場合や削除失敗は無視する。
-pub fn delete_status_file() {
-    if let Some(path) = status_file_path() {
-        match std::fs::remove_file(&path) {
-            Ok(_) => write_log(&format!("status.json removed: {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => write_log(&format!("status.json remove failed: {}", e)),
-        }
+pub fn set_status_output(enabled: bool) -> Result<(), String> {
+    let _lock = STATUS_WRITE_LOCK.lock().unwrap();
+    crate::STATUS_JSON_ENABLED.store(enabled, Ordering::SeqCst);
+    if enabled {
+        return Ok(());
     }
+    storage::access(storage::STATUS, |path| match fs::remove_file(path) {
+        Ok(()) => {
+            write_log("status.json removed");
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    })
 }
 
 fn fetch_claude_usage(

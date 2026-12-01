@@ -9,7 +9,7 @@ Claude Code と Codex CLI のレートリミット使用状況を Windows タス
 
 トレイアイコンにマウスを乗せるか左クリックすると、ポップアップで使用率を確認できます。
 
-![スクリーンショット](Screenshot.png)
+![スクリーンショット](Development/Screenshot.png)
 
 ## 機能
 
@@ -52,26 +52,13 @@ Claude Code と Codex CLI のレートリミット使用状況を Windows タス
 
 [Releases](../../releases) から最新の `LimitChecker.exe` をダウンロードして実行してください。
 
+Windows x64 版の実行には Microsoft Visual C++ v14 ランタイムが必要です。[Microsoft の配布ページ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+
 `icon.ico` を `LimitChecker.exe` と同じフォルダに置くとカスタムアイコンを使用できます。
 
 ### ソースからビルドする場合
 
-**必要なもの:**
-
-- [Rust](https://www.rust-lang.org/tools/install) (rustup 推奨)
-- Windows SDK
-
-```powershell
-git clone [https://github.com/Lasagnoa/LimitChecker.git](https://github.com/Lasagnoa/LimitChecker.git)
-cd LimitChecker
-cargo build --release
-```
-
-ビルド成果物:
-
-```
-target\release\LimitChecker.exe
-```
+`Development` にソースと Cargo プロジェクトがあります。ビルドと `Release\LimitChecker.exe` の作成は [ビルド手順](Development/SPECIFICATION_JA.md#ビルド)を参照してください。
 
 ## 使い方
 
@@ -93,20 +80,26 @@ target\release\LimitChecker.exe
 | status.json を出力 | `status.json` 書き出しのON/OFF |
 | 終了 | アプリを終了 |
 
-### 設定ファイル
+### 実行時データ
 
-設定は自動的に保存されます:
+設定・状態・ログは、起動した exe の隣にある `LimitChecker-data` に保存します。プロジェクト内の開発ビルドでは `Development\target\debug\LimitChecker-data`、`Release` の exe では `Release\LimitChecker-data` です。フォルダは書き込みが必要になった時に作成されます。
 
 ```
-%APPDATA%\LimitChecker\settings.json
+LimitChecker-data\settings.json
+LimitChecker-data\status.json
+LimitChecker-data\limitchecker.log
 ```
+
+以前の `%APPDATA%\LimitChecker\settings.json` を引き継ぐ場合は、アプリを終了し、新しい `LimitChecker-data` フォルダに設定ファイルを手動でコピーしてください。コピー先に設定がある場合は、内容を確認してから置き換えてください。`status.json` は次回の取得時に生成されます。外部ツールから参照している場合は、参照先を変更してください。
+
+Claude の認証が切れた場合は「Claude再ログイン」を選んでください。再ログインを選択した場合の認証情報は、起動した CLI がそれぞれの設定に従って管理します。
 
 ### 状態ファイル (status.json) / 外部連携
 
 ポーリングが完了するたびに次のパスに使用率を書き出します。AIアシスタント等の外部ツールから現在のレート状況を読みたい時に使ってください。
 
 ```
-%APPDATA%\LimitChecker\status.json
+LimitChecker-data\status.json
 ```
 
 即時取得用のサブコマンド:
@@ -115,7 +108,7 @@ target\release\LimitChecker.exe
 LimitChecker.exe --once
 ```
 
-`--once` は常駐インスタンスと同居して動作し、その場で1回 Claude / Codex の使用率を取得して `status.json` を更新し、同じ JSON を標準出力にも書き出します。詳細スキーマは [SPECIFICATION_JA.md](SPECIFICATION_JA.md) を参照してください。
+`--once` は常駐インスタンスと同居して動作し、その場で1回 Claude / Codex の使用率を取得します。JSON を標準出力に書き出し、出力設定が ON の場合は `status.json` も更新します。ファイル操作のエラーは保存先と原因を表示し、`--once` では標準エラーと終了コード `1` で報告します。詳細なスキーマは [仕様書](Development/SPECIFICATION_JA.md#状態ファイル仕様-statusjson)を参照してください。
 
 ## トラブルシューティング
 
@@ -123,7 +116,7 @@ LimitChecker.exe --once
 
 - Claude Code / Codex CLI にログインしているか確認してください
 - 右クリックメニューから「Claude再ログイン」「Codex再ログイン」を試してください
-- 右クリックメニューから「ログ(デバッグ用)」を有効にし、`exe` と同じフォルダの `limitchecker.log` を確認してください
+- 右クリックメニューから「ログ(デバッグ用)」を有効にし、exe の隣の `LimitChecker-data\limitchecker.log` を確認してください
 
 **WSL環境での認証:**
 
@@ -135,7 +128,7 @@ MIT License
 
 ## 技術的な詳細
 
-詳細な仕様は [SPECIFICATION_JA.md](SPECIFICATION_JA.md) を参照してください。
+詳細な仕様は [SPECIFICATION_JA.md](Development/SPECIFICATION_JA.md) を参照してください。
 
 ---
 
@@ -148,7 +141,7 @@ A desktop application that allows you to check the rate limit usage of Claude Co
 
 Check the usage rate in a popup by hovering or left-clicking the tray icon.
 
-![Screenshot](Screenshot.png)
+![Screenshot](Development/Screenshot.png)
 
 ## Features
 
@@ -193,24 +186,11 @@ Download the latest `LimitChecker.exe` from [Releases](../../releases) and run i
 
 Place `icon.ico` in the same folder as `LimitChecker.exe` to use a custom icon.
 
+The Windows x64 build requires the Microsoft Visual C++ v14 runtime. [Microsoft download page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+
 ### Building from source
 
-**Requirements:**
-
-- [Rust](https://www.rust-lang.org/tools/install) (rustup recommended)
-- Windows SDK
-
-```powershell
-git clone [https://github.com/Lasagnoa/LimitChecker.git](https://github.com/Lasagnoa/LimitChecker.git)
-cd LimitChecker
-cargo build --release
-```
-
-Build artifact:
-
-```
-target\release\LimitChecker.exe
-```
+The Cargo project lives in `Development`. See the [build instructions](Development/SPECIFICATION_JA.md#ビルド) to produce `Release\LimitChecker.exe`.
 
 ## Usage
 
@@ -232,13 +212,19 @@ target\release\LimitChecker.exe
 | Write status.json | Toggle `status.json` output |
 | Exit | Exit the application |
 
-### Settings File
+### Runtime Data
 
-Settings are saved automatically:
+Settings, status, and debug logs are stored in `LimitChecker-data` beside the exe. Debug builds in the project use `Development\target\debug\LimitChecker-data`. The exe in `Release` uses `Release\LimitChecker-data`.
 
 ```
-%APPDATA%\LimitChecker\settings.json
+LimitChecker-data\settings.json
+LimitChecker-data\status.json
+LimitChecker-data\limitchecker.log
 ```
+
+To keep your previous settings, close the app and manually copy `%APPDATA%\LimitChecker\settings.json` into the new folder. Check any settings already present before replacing them. Update external tools to read `status.json` from the new location.
+
+Use the login menu when your Claude credentials expire. The Claude and Codex CLI programs manage their own credentials when launched from the login menu.
 
 ## Troubleshooting
 
@@ -246,7 +232,7 @@ Settings are saved automatically:
 
 - Check if you are logged into Claude Code or Codex CLI
 - Try "Claude Re-login" or "Codex Re-login" from the right-click menu
-- Enable "Log (Debug)" from the right-click menu and check `limitchecker.log` in the same folder as the `exe`
+- Enable "Log (Debug)" from the right-click menu and check `LimitChecker-data\limitchecker.log` beside the exe.
 
 **Authentication in WSL environment:**
 

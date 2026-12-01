@@ -1,3 +1,5 @@
-/target
+/Development/target/
+/Release/LimitChecker.exe
+/Release/LimitChecker-data/
 /.claude
 *.log

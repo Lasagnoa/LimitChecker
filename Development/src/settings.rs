@@ -1,5 +1,6 @@
+use crate::storage;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{fs, io};
 
 // デフォルト値定数
 const DEFAULT_POLL_MS: u32 = 60_000; // デフォルト更新間隔: 1分
@@ -33,33 +34,16 @@ impl Default for Settings {
     }
 }
 
-/// 設定ファイルのパスを返す (%APPDATA%\LimitChecker\settings.json)
-fn settings_path() -> Option<PathBuf> {
-    std::env::var("APPDATA").ok().map(|appdata| {
-        PathBuf::from(appdata)
-            .join("LimitChecker")
-            .join("settings.json")
+pub fn load() -> Result<Settings, String> {
+    storage::access(storage::SETTINGS, |path| match fs::read(path) {
+        Ok(data) => Ok(serde_json::from_slice(&data)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(err) => Err(err),
     })
 }
 
-/// 設定をファイルからロードする。失敗時はデフォルト設定を返す
-pub fn load() -> Settings {
-    let Some(path) = settings_path() else {
-        return Settings::default();
-    };
-    let Ok(data) = std::fs::read_to_string(&path) else {
-        return Settings::default();
-    };
-    serde_json::from_str::<Settings>(&data).unwrap_or_default()
-}
-
-/// 設定をファイルに保存する
-pub fn save(settings: &Settings) {
-    let Some(path) = settings_path() else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(data) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(&path, data);
-    }
+pub fn save(settings: &Settings) -> Result<(), String> {
+    storage::access(storage::SETTINGS, |path| {
+        storage::write_json(path, &serde_json::to_vec_pretty(settings)?)
+    })
 }
