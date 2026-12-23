@@ -4,15 +4,49 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_READ_ATTRIBUTES,
 };
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 const DATA_DIR: &str = "LimitChecker-data";
 pub const SETTINGS: &str = "settings.json";
 pub const STATUS: &str = "status.json";
 pub const LOG: &str = "limitchecker.log";
+
+// 同じ Windows セッションの別プロセスとも排他する。所有スレッドで解放する。
+pub struct NamedLock(HANDLE);
+
+impl NamedLock {
+    pub fn acquire(name: &str, timeout_ms: u32) -> io::Result<Self> {
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, crate::to_wide(name).as_ptr());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let error = match WaitForSingleObject(handle, timeout_ms) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Self(handle)),
+                WAIT_TIMEOUT => io::ErrorKind::TimedOut.into(),
+                _ => io::Error::last_os_error(),
+            };
+            CloseHandle(handle);
+            Err(error)
+        }
+    }
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
 
 pub fn exe_dir() -> io::Result<PathBuf> {
     std::env::current_exe()?
@@ -43,6 +77,8 @@ pub fn access<T>(file: &str, operation: impl FnOnce(&Path) -> io::Result<T>) -> 
             format!("{DATA_DIR}\\{file}: cannot locate the executable directory: {err}")
         })?
         .join(DATA_DIR);
+    #[cfg(test)]
+    let dir = dir.with_file_name(format!("LimitChecker-test-{}", std::process::id()));
     let path = dir.join(file);
     check_path(&dir)
         .and_then(|()| check_path(&path))
@@ -103,4 +139,26 @@ pub fn write_json(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(temp_path);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_lock_excludes_other_threads_until_dropped() {
+        let name = format!(r"Local\LimitChecker.Test.{}", std::process::id());
+        let lock = NamedLock::acquire(&name, 0).unwrap();
+        let try_lock = || {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| NamedLock::acquire(&name, 0).map(drop))
+                    .join()
+                    .unwrap()
+            })
+        };
+        assert_eq!(try_lock().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(lock);
+        try_lock().unwrap();
+    }
 }

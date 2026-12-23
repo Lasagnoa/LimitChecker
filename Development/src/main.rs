@@ -5,12 +5,13 @@ mod poller;
 mod settings;
 mod storage;
 
-use poller::{SharedUsageInfo, UsageInfo};
+use poller::UsageInfo;
+use std::cell::Cell;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -42,19 +43,16 @@ const IDM_LOG_TOGGLE: u32 = 1060;
 // status.json 書き出し ON/OFF
 const IDM_STATUS_JSON_TOGGLE: u32 = 1061;
 
-static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
-static POPUP_PINNED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static POPUP_ANCHOR: Cell<Option<POINT>> = const { Cell::new(None) };
+}
+
 pub static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 /// status.json をポーリングのたびに書き出すかどうか (右クリックメニューでトグル)
 pub static STATUS_JSON_ENABLED: AtomicBool = AtomicBool::new(true);
-static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static STORAGE_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ONCE_STORAGE_FAILED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-static LAST_TRAY_MOUSEMOVE_MS: AtomicU64 = AtomicU64::new(0);
-static CLICK_CURSOR_X: AtomicUsize = AtomicUsize::new(0);
-static CLICK_CURSOR_Y: AtomicUsize = AtomicUsize::new(0);
-
 // --- Color scheme (BGR format) ---
 const COL_BG: u32 = 0x001C1C1C;
 const COL_CLAUDE: u32 = 0x005777D9; // #D97757 Claude orange (BGR)
@@ -80,7 +78,7 @@ const SEG_RADIUS: i32 = 3;
 const BAR_ROW_H: i32 = 20;
 const LABEL_W: i32 = 34; // label area, text centered
 const LABEL_BAR_GAP: i32 = 4;
-const BAR_TOTAL_W: i32 = 218; // 10*20 + 9*2
+const BAR_TOTAL_W: i32 = SEG_COUNT * SEG_W + (SEG_COUNT - 1) * SEG_GAP;
 const BAR_PCT_GAP: i32 = 4;
 const PCT_W: i32 = 40; // right-aligned
 
@@ -98,16 +96,17 @@ const BLOCK_GAP: i32 = 4;
 const FONT_NAME: &str = "BIZ UD\u{30B4}\u{30B7}\u{30C3}\u{30AF}"; // BIZ UDゴシック
 
 struct AppState {
-    shared_info: SharedUsageInfo,
-    hwnd: HWND,
-    popup_hwnd: HWND,
-    poll_interval_ms: u32,
+    usage: Mutex<UsageInfo>,
+    refresh: mpsc::SyncSender<()>,
+    hwnd: usize,
+    popup_hwnd: usize,
+    poll_interval_ms: AtomicU32,
 }
 
-static mut APP: Option<AppState> = None;
+static APP: OnceLock<AppState> = OnceLock::new();
 
-fn app() -> &'static mut AppState {
-    unsafe { APP.as_mut().unwrap() }
+fn app() -> &'static AppState {
+    APP.get().expect("tray is initialized")
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -188,13 +187,6 @@ fn tr(id: TextId) -> &'static str {
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
 /// --once モード: 親プロセスのコンソールにアタッチして1回だけポーリングし、JSONを標準出力に書く。
 /// status.json への書き出しは設定 (status_json_enabled) に従う。標準出力は常に書く。
 fn run_once_and_exit() {
@@ -213,13 +205,8 @@ fn run_once_and_exit() {
     LOG_ENABLED.store(s.log_enabled, Ordering::SeqCst);
     STATUS_JSON_ENABLED.store(s.status_json_enabled, Ordering::SeqCst);
 
-    let shared = poller::create_shared_info();
-    poller::poll_once(&shared);
+    let json = poller::poll_once(&mut UsageInfo::default());
 
-    let json = {
-        let info = shared.lock().unwrap();
-        poller::build_status_json(&info)
-    };
     println!("{}", json);
     if ONCE_STORAGE_FAILED.load(Ordering::SeqCst) {
         std::process::exit(1);
@@ -253,11 +240,12 @@ fn report_once_storage_error(error: &str) {
 }
 
 fn report_background_storage_error(error: String) {
-    let hwnd = MAIN_HWND.load(Ordering::SeqCst) as HWND;
-    if hwnd.is_null() {
+    let Some(state) = APP.get() else {
         report_once_storage_error(&error);
         return;
-    }
+    };
+    let hwnd = state.hwnd as HWND;
+
     STORAGE_ERRORS.lock().unwrap().push(error);
     unsafe { PostMessageW(hwnd, WM_STORAGE_ERROR, 0, 0) };
 }
@@ -269,19 +257,22 @@ fn load_settings(once: bool) -> settings::Settings {
         } else {
             show_storage_error(std::ptr::null_mut(), &error);
         }
-        settings::Settings::default()
+        settings::Settings {
+            status_json_enabled: false,
+            ..settings::Settings::default()
+        }
     })
 }
 
 fn save_setting(change: impl FnOnce(&mut settings::Settings)) -> bool {
     let mut s = settings::Settings {
-        poll_interval_ms: app().poll_interval_ms,
+        poll_interval_ms: app().poll_interval_ms.load(Ordering::SeqCst),
         log_enabled: LOG_ENABLED.load(Ordering::SeqCst),
         status_json_enabled: STATUS_JSON_ENABLED.load(Ordering::SeqCst),
     };
     change(&mut s);
     if let Err(error) = settings::save(&s) {
-        show_storage_error(app().hwnd, &error);
+        show_storage_error(app().hwnd as HWND, &error);
         return false;
     }
     true
@@ -295,7 +286,16 @@ fn main() {
         return;
     }
 
-    // 多重起動防止: 同じウィンドウクラスが既に存在する場合は終了
+    // ウィンドウ作成前の同時起動も防ぐ。--once は対象外。
+    let _instance = match storage::NamedLock::acquire(r"Local\LimitChecker.Tray", 0) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return,
+        Err(error) => {
+            show_storage_error(std::ptr::null_mut(), &error.to_string());
+            return;
+        }
+    };
+    // 名前付きロックを持たない旧版との重複も防ぐ。
     unsafe {
         let class_name = to_wide("LimitCheckerClass");
         let existing = FindWindowW(class_name.as_ptr(), std::ptr::null());
@@ -314,8 +314,6 @@ fn main() {
     let s = load_settings(false);
     LOG_ENABLED.store(s.log_enabled, Ordering::SeqCst);
     STATUS_JSON_ENABLED.store(s.status_json_enabled, Ordering::SeqCst);
-
-    let shared_info = poller::create_shared_info();
 
     unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
@@ -382,24 +380,31 @@ fn main() {
             std::ptr::null(),
         );
 
-        APP = Some(AppState {
-            shared_info: shared_info.clone(),
-            hwnd,
-            popup_hwnd,
-            poll_interval_ms: s.poll_interval_ms,
+        if hwnd.is_null() || popup_hwnd.is_null() {
+            return;
+        }
+        // 通信は常に1件だけ実行し、連打された更新要求は次の1件にまとめる。
+        let (refresh, requests) = mpsc::sync_channel(1);
+        let state = APP.get_or_init(|| AppState {
+            usage: Mutex::new(UsageInfo::default()),
+            refresh,
+            hwnd: hwnd as usize,
+            popup_hwnd: popup_hwnd as usize,
+            poll_interval_ms: AtomicU32::new(s.poll_interval_ms),
         });
 
         add_tray_icon(hwnd);
         SetTimer(hwnd, TIMER_POLL, s.poll_interval_ms, None);
         SetTimer(hwnd, TIMER_COUNTDOWN, 30_000, None);
-        MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
-
-        let shared_clone = shared_info.clone();
         std::thread::spawn(move || {
-            poller::poll_once(&shared_clone);
-            let h = MAIN_HWND.load(Ordering::SeqCst) as HWND;
-            PostMessageW(h, WM_POLL_DONE, 0, 0);
+            let mut info = UsageInfo::default();
+            for () in requests {
+                poller::poll_once(&mut info);
+                *state.usage.lock().unwrap() = info.clone();
+                PostMessageW(state.hwnd as HWND, WM_POLL_DONE, 0, 0);
+            }
         });
+        do_refresh();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -439,9 +444,10 @@ unsafe fn add_tray_icon(hwnd: HWND) {
             hicon = h as HICON;
         }
     }
-    if hicon.is_null() {
+    let custom_icon = !hicon.is_null();
+    if !custom_icon {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let h = LoadIconW(hinstance, 1 as *const u16);
+        let h = LoadIconW(hinstance, std::ptr::without_provenance(1));
         if !h.is_null() {
             hicon = h;
         } else {
@@ -450,6 +456,9 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     }
     nid.hIcon = hicon;
     Shell_NotifyIconW(NIM_ADD, &nid);
+    if custom_icon {
+        DestroyIcon(hicon);
+    }
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -460,147 +469,116 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// 1リミット窓分の行高さ (バー + リセット詳細)
-fn window_row_h() -> i32 {
-    BAR_ROW_H + BAR_DETAIL_GAP + DETAIL_ROW_H
+const WINDOW_ROW_H: i32 = BAR_ROW_H + BAR_DETAIL_GAP + DETAIL_ROW_H;
+
+fn visible_providers(
+    info: &UsageInfo,
+) -> impl Iterator<Item = (&'static str, u32, &poller::ProviderUsage)> {
+    [
+        info.claude_configured
+            .then_some(("Claude", COL_CLAUDE, &info.claude)),
+        info.codex_configured
+            .then_some(("Codex", COL_CODEX, &info.codex)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
-/// 1プロバイダー分のセクション高さ。APIに存在する窓だけを数える。
-fn provider_section_h(usage: &poller::ProviderUsage) -> i32 {
-    let session_h = if usage.session_available {
-        window_row_h()
-    } else {
-        0
-    };
-    let weekly_h = if usage.weekly_available {
-        window_row_h()
-    } else {
-        0
-    };
-    let window_gap = if usage.session_available && usage.weekly_available {
-        BLOCK_GAP
-    } else {
-        0
-    };
-
-    TITLE_ROW_H + TITLE_BAR_GAP + session_h + window_gap + weekly_h
+fn visible_windows(
+    usage: &poller::ProviderUsage,
+) -> impl Iterator<Item = (&'static str, f64, Option<chrono::DateTime<chrono::Utc>>)> {
+    [
+        usage
+            .session_available
+            .then_some(("5H", usage.session_pct, usage.session_resets_at)),
+        usage
+            .weekly_available
+            .then_some(("7D", usage.weekly_pct, usage.weekly_resets_at)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
-/// 設定済みプロバイダーの数に応じてポップアップ高さを計算する
 fn calc_popup_height(info: &UsageInfo) -> i32 {
-    let claude_h = if info.claude_configured {
-        provider_section_h(&info.claude)
-    } else {
-        0
-    };
-    let codex_h = if info.codex_configured {
-        provider_section_h(&info.codex)
-    } else {
-        0
-    };
-    // 両方表示する場合はセクション間に BLOCK_GAP を追加
-    let gap = if info.claude_configured && info.codex_configured {
-        BLOCK_GAP
-    } else {
-        0
-    };
-    // どちらも未設定なら最低限の高さ (メッセージ表示用)
-    if !info.claude_configured && !info.codex_configured {
-        return PAD + BAR_ROW_H + PAD;
+    let mut height = 0;
+    for (_, _, provider) in visible_providers(info) {
+        if height > 0 {
+            height += BLOCK_GAP;
+        }
+        let count = visible_windows(provider).count() as i32;
+        height +=
+            TITLE_ROW_H + TITLE_BAR_GAP + count * WINDOW_ROW_H + (count - 1).max(0) * BLOCK_GAP;
     }
-    PAD + claude_h + gap + codex_h + PAD
+    PAD * 2 + height.max(BAR_ROW_H)
 }
 
-unsafe fn show_popup(_hwnd: HWND) {
-    let popup_hwnd = app().popup_hwnd;
-
-    let info = app().shared_info.lock().unwrap();
-    let popup_h = calc_popup_height(&info);
-    drop(info);
-
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-
-    CLICK_CURSOR_X.store(pt.x as usize, Ordering::SeqCst);
-    CLICK_CURSOR_Y.store(pt.y as usize, Ordering::SeqCst);
-
-    let mut rc: RECT = std::mem::zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as *mut _, 0);
-
-    let x = (pt.x - POPUP_W / 2).max(rc.left).min(rc.right - POPUP_W);
-    let y = if pt.y > (rc.bottom - rc.top) / 2 {
-        pt.y - popup_h - 24
+fn popup_position(pt: POINT, rc: RECT, height: i32) -> (i32, i32) {
+    let x = pt.x - POPUP_W / 2;
+    let y = if pt.y > rc.top + (rc.bottom - rc.top) / 2 {
+        pt.y - height - 24
     } else {
         pt.y + 24
     };
-
-    SetWindowPos(
-        popup_hwnd,
-        HWND_TOPMOST,
-        x,
-        y,
-        POPUP_W,
-        popup_h,
-        SWP_NOACTIVATE,
-    );
-
-    let rgn = CreateRoundRectRgn(0, 0, POPUP_W, popup_h, WIN_RADIUS, WIN_RADIUS);
-    SetWindowRgn(popup_hwnd, rgn, 1);
-
-    ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
-    InvalidateRect(popup_hwnd, std::ptr::null(), 1);
-    POPUP_VISIBLE.store(true, Ordering::SeqCst);
-
-    let main_hwnd = app().hwnd;
-    SetTimer(main_hwnd, TIMER_HOVER_CHECK, 100, None);
+    (
+        x.min(rc.right - POPUP_W).max(rc.left),
+        y.min(rc.bottom - height).max(rc.top),
+    )
 }
 
-unsafe fn show_popup_click(hwnd: HWND) {
-    POPUP_PINNED.store(true, Ordering::SeqCst);
-    show_popup(hwnd);
+unsafe fn layout_popup(pt: POINT) {
+    let popup = app().popup_hwnd as HWND;
+    let height = calc_popup_height(&app().usage.lock().unwrap());
+    let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut info.rcWork as *mut _ as *mut _, 0);
+    }
+    let (x, y) = popup_position(pt, info.rcWork, height);
+    SetWindowPos(popup, HWND_TOPMOST, x, y, POPUP_W, height, SWP_NOACTIVATE);
+    let region = CreateRoundRectRgn(0, 0, POPUP_W, height, WIN_RADIUS, WIN_RADIUS);
+    if !region.is_null() && SetWindowRgn(popup, region, 1) == 0 {
+        DeleteObject(region);
+    }
+    InvalidateRect(popup, std::ptr::null(), 1);
+}
+
+unsafe fn show_popup() {
+    let mut pt: POINT = std::mem::zeroed();
+    if GetCursorPos(&mut pt) == 0 {
+        return;
+    }
+    POPUP_ANCHOR.set(Some(pt));
+    layout_popup(pt);
+    ShowWindow(app().popup_hwnd as HWND, SW_SHOWNOACTIVATE);
+    SetTimer(app().hwnd as HWND, TIMER_HOVER_CHECK, 100, None);
 }
 
 unsafe fn hide_popup() {
-    if !POPUP_VISIBLE.load(Ordering::SeqCst) {
-        return;
+    if POPUP_ANCHOR.take().is_some() {
+        ShowWindow(app().popup_hwnd as HWND, SW_HIDE);
+        KillTimer(app().hwnd as HWND, TIMER_HOVER_CHECK);
     }
-    let popup_hwnd = app().popup_hwnd;
-    ShowWindow(popup_hwnd, SW_HIDE);
-    POPUP_VISIBLE.store(false, Ordering::SeqCst);
-    POPUP_PINNED.store(false, Ordering::SeqCst);
-    let main_hwnd = app().hwnd;
-    KillTimer(main_hwnd, TIMER_HOVER_CHECK);
 }
 
-unsafe fn is_cursor_on_popup() -> bool {
+unsafe fn cursor_left_popup() -> bool {
+    let Some(anchor) = POPUP_ANCHOR.get() else {
+        return false;
+    };
     let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    let popup_hwnd = app().popup_hwnd;
-    let mut popup_rc: RECT = std::mem::zeroed();
-    GetWindowRect(popup_hwnd, &mut popup_rc);
-    popup_rc.left -= 2;
-    popup_rc.top -= 2;
-    popup_rc.right += 2;
-    popup_rc.bottom += 2;
-    pt.x >= popup_rc.left
-        && pt.x <= popup_rc.right
-        && pt.y >= popup_rc.top
-        && pt.y <= popup_rc.bottom
-}
-
-unsafe fn has_cursor_moved_from_click() -> bool {
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    let cx = CLICK_CURSOR_X.load(Ordering::SeqCst) as i32;
-    let cy = CLICK_CURSOR_Y.load(Ordering::SeqCst) as i32;
-    let dx = (pt.x - cx).abs();
-    let dy = (pt.y - cy).abs();
-    dx > 10 || dy > 10
+    if GetCursorPos(&mut pt) == 0
+        || (pt.x.abs_diff(anchor.x) <= 10 && pt.y.abs_diff(anchor.y) <= 10)
+    {
+        return false;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(app().popup_hwnd as HWND, &mut rc);
+    pt.x < rc.left - 2 || pt.x > rc.right + 2 || pt.y < rc.top - 2 || pt.y > rc.bottom + 2
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {
     let hmenu = CreatePopupMenu();
-    let interval = app().poll_interval_ms;
+    let interval = app().poll_interval_ms.load(Ordering::SeqCst);
 
     // 今すぐ更新
     AppendMenuW(
@@ -726,21 +704,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
     DestroyMenu(hmenu);
 }
 
-unsafe fn do_refresh() {
-    let shared = app().shared_info.clone();
-    std::thread::spawn(move || {
-        poller::poll_once(&shared);
-        let h = MAIN_HWND.load(Ordering::SeqCst) as HWND;
-        PostMessageW(h, WM_POLL_DONE, 0, 0);
-    });
+fn do_refresh() {
+    let _ = app().refresh.try_send(());
 }
 
 unsafe fn set_poll_interval(ms: u32) {
     if !save_setting(|s| s.poll_interval_ms = ms) {
         return;
     }
-    app().poll_interval_ms = ms;
-    let hwnd = app().hwnd;
+    app().poll_interval_ms.store(ms, Ordering::SeqCst);
+    let hwnd = app().hwnd as HWND;
+
     KillTimer(hwnd, TIMER_POLL);
     SetTimer(hwnd, TIMER_POLL, ms, None);
 }
@@ -751,6 +725,9 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if APP.get().is_none() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     match msg {
         m if m != 0 && m == TASKBAR_CREATED_MSG.load(Ordering::SeqCst) => {
             add_tray_icon(hwnd);
@@ -759,20 +736,12 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAYICON => {
             let event = (lparam & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP => {
-                    show_popup_click(hwnd);
-                }
+                WM_LBUTTONUP => show_popup(),
                 WM_RBUTTONUP => {
                     hide_popup();
                     show_context_menu(hwnd);
                 }
-                WM_MOUSEMOVE => {
-                    LAST_TRAY_MOUSEMOVE_MS.store(now_ms(), Ordering::SeqCst);
-                    if !POPUP_VISIBLE.load(Ordering::SeqCst) {
-                        POPUP_PINNED.store(false, Ordering::SeqCst);
-                        show_popup(hwnd);
-                    }
-                }
+                WM_MOUSEMOVE if POPUP_ANCHOR.get().is_none() => show_popup(),
                 _ => {}
             }
             0
@@ -781,22 +750,23 @@ unsafe extern "system" fn wnd_proc(
             let cmd = (wparam & 0xFFFF) as u32;
             match cmd {
                 IDM_REFRESH => do_refresh(),
-                IDM_LOGIN_CLAUDE => {
-                    std::thread::spawn(|| {
-                        let _ = std::process::Command::new("claude")
-                            .args(["auth", "login"])
-                            .spawn();
-                    });
+                IDM_LOGIN_CLAUDE | IDM_LOGIN_CODEX => {
+                    let (program, args): (_, &[_]) = if cmd == IDM_LOGIN_CLAUDE {
+                        ("claude", &["auth", "login"])
+                    } else {
+                        ("codex", &["login"])
+                    };
+                    if let Err(error) = std::process::Command::new(program).args(args).spawn() {
+                        let message = format!("{program}\n{error}");
+                        MessageBoxW(
+                            hwnd,
+                            to_wide(&message).as_ptr(),
+                            to_wide("LimitChecker").as_ptr(),
+                            MB_ICONERROR,
+                        );
+                    }
                 }
-                IDM_LOGIN_CODEX => {
-                    std::thread::spawn(|| {
-                        let _ = std::process::Command::new("codex").args(["login"]).spawn();
-                    });
-                }
-                IDM_EXIT => {
-                    remove_tray_icon(hwnd);
-                    PostQuitMessage(0);
-                }
+                IDM_EXIT => PostQuitMessage(0),
                 IDM_INTERVAL_1 => set_poll_interval(60_000),
                 IDM_INTERVAL_5 => set_poll_interval(5 * 60_000),
                 IDM_INTERVAL_15 => set_poll_interval(15 * 60_000),
@@ -843,28 +813,21 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             match wparam {
                 TIMER_POLL => do_refresh(),
-                TIMER_COUNTDOWN => {
-                    if POPUP_VISIBLE.load(Ordering::SeqCst) {
-                        InvalidateRect(app().popup_hwnd, std::ptr::null(), 1);
-                    }
+                TIMER_COUNTDOWN if POPUP_ANCHOR.get().is_some() => {
+                    InvalidateRect(app().popup_hwnd as HWND, std::ptr::null(), 1);
                 }
-                TIMER_HOVER_CHECK => {
-                    if POPUP_VISIBLE.load(Ordering::SeqCst) {
-                        if has_cursor_moved_from_click() && !is_cursor_on_popup() {
-                            hide_popup();
-                        }
-                    }
-                }
+                TIMER_HOVER_CHECK if cursor_left_popup() => hide_popup(),
                 _ => {}
             }
             0
         }
         WM_POLL_DONE => {
-            if POPUP_VISIBLE.load(Ordering::SeqCst) {
-                InvalidateRect(app().popup_hwnd, std::ptr::null(), 1);
+            if let Some(anchor) = POPUP_ANCHOR.get() {
+                layout_popup(anchor);
             }
             0
         }
+
         WM_STORAGE_ERROR => {
             let errors = std::mem::take(&mut *STORAGE_ERRORS.lock().unwrap());
             if !errors.is_empty() {
@@ -873,7 +836,6 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            remove_tray_icon(hwnd);
             PostQuitMessage(0);
             0
         }
@@ -1054,102 +1016,21 @@ unsafe extern "system" fn popup_wnd_proc(
                 CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
             let old_font = SelectObject(hdc, bold_font as _);
 
-            let info = app().shared_info.lock().unwrap();
-            let info_clone = info.clone();
-            drop(info);
-
+            let info = app().usage.lock().unwrap().clone();
             let mut cy = PAD;
-
-            // Claude セクション (トークンが見つかった場合のみ表示)
-            if info_clone.claude_configured {
-                draw_title_row(hdc, cy, "Claude", COL_CLAUDE, title_font);
+            for (title, color, usage) in visible_providers(&info) {
+                draw_title_row(hdc, cy, title, color, title_font);
                 cy += TITLE_ROW_H + TITLE_BAR_GAP;
-
-                if info_clone.claude.session_available {
-                    draw_bar_row(
-                        hdc,
-                        cy,
-                        "5H",
-                        info_clone.claude.session_pct,
-                        COL_CLAUDE,
-                        bold_font,
-                    );
-                    cy += BAR_ROW_H + BAR_DETAIL_GAP;
-                    if let Some(ref reset) = info_clone.claude.session_resets_at {
-                        draw_detail_row(hdc, cy, reset, detail_font);
+                for (label, pct, reset) in visible_windows(usage) {
+                    draw_bar_row(hdc, cy, label, pct, color, bold_font);
+                    if let Some(reset) = reset {
+                        draw_detail_row(hdc, cy + BAR_ROW_H + BAR_DETAIL_GAP, &reset, detail_font);
                     }
-                    cy += DETAIL_ROW_H;
-                }
-                if info_clone.claude.session_available && info_clone.claude.weekly_available {
-                    cy += BLOCK_GAP;
-                }
-
-                if info_clone.claude.weekly_available {
-                    draw_bar_row(
-                        hdc,
-                        cy,
-                        "7D",
-                        info_clone.claude.weekly_pct,
-                        COL_CLAUDE,
-                        bold_font,
-                    );
-                    cy += BAR_ROW_H + BAR_DETAIL_GAP;
-                    if let Some(ref reset) = info_clone.claude.weekly_resets_at {
-                        draw_detail_row(hdc, cy, reset, detail_font);
-                    }
-                    cy += DETAIL_ROW_H;
-                }
-
-                // Codex も表示する場合はセクション間ギャップを追加
-                if info_clone.codex_configured {
-                    cy += BLOCK_GAP;
+                    cy += WINDOW_ROW_H + BLOCK_GAP;
                 }
             }
 
-            // Codex セクション (トークンが見つかった場合のみ表示)
-            if info_clone.codex_configured {
-                draw_title_row(hdc, cy, "Codex", COL_CODEX, title_font);
-                cy += TITLE_ROW_H + TITLE_BAR_GAP;
-
-                if info_clone.codex.session_available {
-                    draw_bar_row(
-                        hdc,
-                        cy,
-                        "5H",
-                        info_clone.codex.session_pct,
-                        COL_CODEX,
-                        bold_font,
-                    );
-                    cy += BAR_ROW_H + BAR_DETAIL_GAP;
-                    if let Some(ref reset) = info_clone.codex.session_resets_at {
-                        draw_detail_row(hdc, cy, reset, detail_font);
-                    }
-                    cy += DETAIL_ROW_H;
-                }
-                if info_clone.codex.session_available && info_clone.codex.weekly_available {
-                    cy += BLOCK_GAP;
-                }
-
-                if info_clone.codex.weekly_available {
-                    draw_bar_row(
-                        hdc,
-                        cy,
-                        "7D",
-                        info_clone.codex.weekly_pct,
-                        COL_CODEX,
-                        bold_font,
-                    );
-                    cy += BAR_ROW_H + BAR_DETAIL_GAP;
-                    if let Some(ref reset) = info_clone.codex.weekly_resets_at {
-                        draw_detail_row(hdc, cy, reset, detail_font);
-                    }
-                    cy += DETAIL_ROW_H;
-                }
-                let _ = cy;
-            }
-
-            // 両方未設定の場合はメッセージを表示
-            if !info_clone.claude_configured && !info_clone.codex_configured {
+            if !info.claude_configured && !info.codex_configured {
                 SelectObject(hdc, bold_font as _);
                 SetTextColor(hdc, COL_WHITE);
                 let msg = to_wide(tr(TextId::LoginRequired));
@@ -1168,8 +1049,6 @@ unsafe extern "system" fn popup_wnd_proc(
                 );
             }
 
-            // エラーはポップアップに表示せずログファイルにのみ出力する
-
             SelectObject(hdc, old_font);
             DeleteObject(bold_font as _);
             DeleteObject(detail_font as _);
@@ -1178,5 +1057,39 @@ unsafe extern "system" fn popup_wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_height_tracks_provider_and_window_changes() {
+        let mut info = UsageInfo {
+            claude_configured: false,
+            ..UsageInfo::default()
+        };
+        let both = calc_popup_height(&info);
+        info.codex.session_available = false;
+        let weekly = calc_popup_height(&info);
+        assert_eq!(both - weekly, WINDOW_ROW_H + BLOCK_GAP);
+        assert_eq!(weekly, PAD * 2 + TITLE_ROW_H + TITLE_BAR_GAP + WINDOW_ROW_H);
+        info.codex_configured = false;
+        assert_eq!(calc_popup_height(&info), PAD * 2 + BAR_ROW_H);
+    }
+
+    #[test]
+    fn popup_stays_on_offset_monitor() {
+        let work = RECT {
+            left: -1920,
+            top: 1080,
+            right: 0,
+            bottom: 2120,
+        };
+        let (x, y) = popup_position(POINT { x: -10, y: 1081 }, work, 180);
+        assert_eq!((x, y), (-POPUP_W, 1105));
+        let (x, y) = popup_position(POINT { x: -1920, y: 2160 }, work, 180);
+        assert_eq!((x, y), (work.left, work.bottom - 180));
     }
 }

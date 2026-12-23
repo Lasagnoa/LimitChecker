@@ -2,13 +2,13 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClaudeCredentialsFile {
     #[serde(rename = "claudeAiOauth")]
     claude_ai_oauth: Option<ClaudeOAuthEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ClaudeOAuthEntry {
     #[serde(rename = "accessToken")]
     access_token: String,
@@ -16,36 +16,25 @@ struct ClaudeOAuthEntry {
     expires_at: u64,
 }
 
-impl ClaudeOAuthEntry {
-    fn remaining_ms(&self) -> i64 {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        self.expires_at as i64 - now_ms as i64
-    }
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CodexCredentialsFile {
     tokens: Option<CodexTokenEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CodexTokenEntry {
     access_token: String,
 }
 
-#[derive(Debug, Clone)]
 pub enum ClaudeAuth {
     BearerToken(String),
-    Unsupported(String),
+    Unsupported(&'static str),
 }
 
 pub fn read_claude_auth() -> Option<ClaudeAuth> {
     if uses_claude_cloud_provider() {
         return Some(ClaudeAuth::Unsupported(
-            "cloud provider authentication is selected by Claude Code".to_string(),
+            "cloud provider authentication is selected by Claude Code",
         ));
     }
 
@@ -55,7 +44,7 @@ pub fn read_claude_auth() -> Option<ClaudeAuth> {
 
     if non_empty_env("ANTHROPIC_API_KEY").is_some() {
         return Some(ClaudeAuth::Unsupported(
-            "ANTHROPIC_API_KEY does not expose Claude Code 5H/7D OAuth usage headers".to_string(),
+            "ANTHROPIC_API_KEY does not expose Claude Code 5H/7D OAuth usage headers",
         ));
     }
 
@@ -63,21 +52,21 @@ pub fn read_claude_auth() -> Option<ClaudeAuth> {
         return Some(ClaudeAuth::BearerToken(strip_bearer_prefix(&token)));
     }
 
-    let mut candidates = Vec::new();
-
-    if let Some(p) = claude_config_dir().map(|dir| dir.join(".credentials.json")) {
-        if p.exists() {
-            candidates.push(p);
-        }
-    }
-    if let Some(p) = dirs::home_dir().map(|h| h.join(".claude").join(".credentials.json")) {
-        if p.exists() {
-            candidates.push(p);
-        }
-    }
-    candidates.extend(wsl_credential_paths(".claude", ".credentials.json"));
-
-    read_best_claude_token_from(&candidates).map(ClaudeAuth::BearerToken)
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let local = [
+        claude_config_dir(),
+        dirs::home_dir().map(|home| home.join(".claude")),
+    ];
+    let files = local
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(".credentials.json"))
+        .chain(wsl_credential_paths(".claude", ".credentials.json"))
+        .filter_map(|path| std::fs::read(path).ok());
+    first_claude_token(files, now_ms).map(ClaudeAuth::BearerToken)
 }
 
 fn claude_config_dir() -> Option<PathBuf> {
@@ -111,69 +100,64 @@ fn strip_bearer_prefix(token: &str) -> String {
         .to_string()
 }
 
-fn read_best_claude_token_from(candidates: &[PathBuf]) -> Option<String> {
-    let mut best_token: Option<(String, i64)> = None;
-
-    for path in candidates {
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(creds) = serde_json::from_str::<ClaudeCredentialsFile>(&data) {
-                if let Some(oauth) = creds.claude_ai_oauth {
-                    let remaining = oauth.remaining_ms();
-                    if remaining > 0 {
-                        match &best_token {
-                            Some((_, best_remaining)) if remaining <= *best_remaining => {}
-                            _ => best_token = Some((oauth.access_token, remaining)),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    best_token.map(|(token, _)| token)
+fn first_claude_token(
+    mut files: impl Iterator<Item = impl AsRef<[u8]>>,
+    now_ms: u128,
+) -> Option<String> {
+    files.find_map(|data| {
+        let credentials: ClaudeCredentialsFile = serde_json::from_slice(data.as_ref()).ok()?;
+        let oauth = credentials.claude_ai_oauth?;
+        let token = oauth.access_token.trim();
+        (u128::from(oauth.expires_at) > now_ms && !token.is_empty()).then(|| token.to_owned())
+    })
 }
 
 pub fn read_codex_token() -> Option<String> {
-    let mut candidates = Vec::new();
-
-    if let Some(p) = dirs::home_dir().map(|h| h.join(".codex").join("auth.json")) {
-        if p.exists() {
-            candidates.push(p);
-        }
-    }
-    candidates.extend(wsl_credential_paths(".codex", "auth.json"));
-
-    for path in candidates {
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(creds) = serde_json::from_str::<CodexCredentialsFile>(&data) {
-                if let Some(tokens) = creds.tokens {
-                    if !tokens.access_token.trim().is_empty() {
-                        return Some(tokens.access_token);
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    dirs::home_dir()
+        .into_iter()
+        .map(|home| home.join(".codex").join("auth.json"))
+        .chain(wsl_credential_paths(".codex", "auth.json"))
+        .find_map(|path| {
+            let data = std::fs::read(path).ok()?;
+            let creds: CodexCredentialsFile = serde_json::from_slice(&data).ok()?;
+            let tokens = creds.tokens?;
+            let token = tokens.access_token.trim();
+            (!token.is_empty()).then(|| token.to_owned())
+        })
 }
 
-fn wsl_credential_paths(config_dir: &str, file_name: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for base in [r"\\wsl$", r"\\wsl.localhost"] {
-        if let Ok(entries) = std::fs::read_dir(PathBuf::from(base)) {
-            for entry in entries.flatten() {
-                let home = entry.path().join("home");
-                if let Ok(users) = std::fs::read_dir(&home) {
-                    for user in users.flatten() {
-                        let cred = user.path().join(config_dir).join(file_name);
-                        if cred.exists() {
-                            paths.push(cred);
-                        }
-                    }
-                }
-            }
-        }
+fn wsl_credential_paths(
+    config_dir: &'static str,
+    file_name: &'static str,
+) -> impl Iterator<Item = PathBuf> {
+    fn entries(path: impl AsRef<std::path::Path>) -> impl Iterator<Item = std::fs::DirEntry> {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
     }
-    paths
+
+    // ローカルに有効な認証情報があれば WSL にはアクセスしない。
+    [r"\\wsl$", r"\\wsl.localhost"]
+        .into_iter()
+        .flat_map(entries)
+        .flat_map(|entry| entries(entry.path().join("home")))
+        .map(move |user| user.path().join(config_dir).join(file_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_valid_claude_token_wins_even_if_another_expires_later() {
+        let files = [
+            r#"{"claudeAiOauth":{"accessToken":"expired","expiresAt":100}}"#,
+            r#"{"claudeAiOauth":{"accessToken":" ","expiresAt":200}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"chosen","expiresAt":101}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"other","expiresAt":999}}"#,
+        ];
+        let token = first_claude_token(files.into_iter(), 100);
+        assert_eq!(token.as_deref(), Some("chosen"));
+    }
 }

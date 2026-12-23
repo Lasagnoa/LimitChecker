@@ -128,6 +128,8 @@ MIT License
 
 ## 技術的な詳細
 
+Claude の使用量 API が失敗した場合や有効な使用率を一つも返さない場合、Messages API に最小限のリクエストを送ります。この通信で利用枠を消費することがあります。
+
 詳細な仕様は [SPECIFICATION_JA.md](Development/SPECIFICATION_JA.md) を参照してください。
 
 ---
@@ -244,4 +246,6 @@ MIT License
 
 ## Technical Details
 
-See [SPECIFICATION_EN.md](SPECIFICATION_EN.md) for detailed specifications.
+If the Claude usage API fails or returns no valid usage percentages, LimitChecker sends a minimal request to the Messages API. This can count against your usage limit.
+
+See the [Japanese specification](Development/SPECIFICATION_JA.md) for details.

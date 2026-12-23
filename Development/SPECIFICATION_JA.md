@@ -51,7 +51,7 @@ Codex
 ### Claude
 
 Claude は Claude Code の OAuth/Bearer token を使い、まず Claude Code OAuth 使用量 API から 5時間枠と 7日枠の使用率を読みます。
-OAuth 使用量 API が失敗した場合のみ、従来どおり Messages API のレスポンスヘッダーからの取得にフォールバックします。
+OAuth 使用量 API が失敗した場合は、Messages API のレスポンスヘッダーから取得します。HTTP 200 でも有効な使用率が一つもない場合は同様に扱います。Messages API へのリクエストは利用枠を消費する場合があります。数値の 0% は有効な使用率です。
 
 認証情報は Claude Code の現行仕様に近い順序で確認します。
 
@@ -68,6 +68,8 @@ OAuth 使用量 API が失敗した場合のみ、従来どおり Messages API �
 5. `$CLAUDE_CONFIG_DIR\.credentials.json`（相対指定は exe のフォルダが基準）
 6. `%USERPROFILE%\.claude\.credentials.json`
 7. WSL環境の `.claude/.credentials.json`
+
+認証ファイルは上記の順に調べ、空でなく有効期限が切れていない最初のトークンを使います。複数のファイルが有効でも、残りの有効期間でアカウントを切り替えません。
 
 有効なトークンがない場合は、右クリックメニューの「Claude再ログイン」から認証します。LimitChecker はポーリング時に認証ファイルを読み取ります。再ログインを選択した場合の認証情報は、起動した CLI が管理します。
 
@@ -90,7 +92,7 @@ Claude OAuth 使用量取得リクエスト:
 | `/seven_day/utilization` | 7日枠の使用率。値はパーセント |
 | `/seven_day/resets_at` | 7日枠のリセット時刻 |
 
-`seven_day` がない場合は、`seven_day_opus` / `seven_day_sonnet` / `seven_day_haiku` / `seven_day_oauth_apps` のうち使用率が最大のものを7日枠として表示します。
+`seven_day` が欠けているか、`null` などで使用率が読めない場合は、`seven_day_opus` / `seven_day_sonnet` / `seven_day_haiku` / `seven_day_oauth_apps` のうち使用率が最大のものを7日枠として表示します。
 reset時刻は Unix epoch 秒と RFC3339 の両方を読めます。
 
 Messages API フォールバック取得リクエスト:
@@ -153,6 +155,7 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 
 - Claude または Codex の取得に失敗しても、失敗した側は前回表示を保持します。
 - 片方の取得失敗で、もう片方の表示は止めません。
+- 片方の時間枠だけに有効な使用率があるときは、その枠だけを表示します。更新中に別の更新要求があったときは、完了後にまとめて1回取得します。
 - API取得エラーはポップアップには表示せず、ログON時のみ `limitchecker.log` に記録します。
 - 初回起動時など前回値がない場合はデフォルトの `0%` 表示になります。
 
@@ -178,9 +181,11 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 
 | 項目 | 内容 |
 | --- | --- |
-| `poll_interval_ms` | 更新間隔 |
+| `poll_interval_ms` | 更新間隔（ミリ秒）。60,000 未満の値は 60,000 として扱う |
 | `log_enabled` | デバッグログON/OFF |
 | `status_json_enabled` | status.json 書き出しON/OFF (デフォルト: ON) |
+
+UTF-8 の設定ファイルは BOM の有無にかかわらず読み取れます。ファイルが存在しても設定の読み込みに失敗した場合は、エラーを表示し、状態ファイルの出力を停止します。
 
 ## 状態ファイル仕様 (status.json)
 
@@ -193,7 +198,7 @@ Codex は Codex CLI の ChatGPTログイン用 OAuth token を使います。
 | `app_version` | string | LimitChecker のバージョン |
 | `claude_configured` | bool | Claude のトークンが見つかったか |
 | `claude.session_available` | bool | 5時間枠がレスポンスに存在するか |
-| `claude.session_pct` | number | 5時間枠の使用率 (0〜100) |
+| `claude.session_pct` | number | 5時間枠の使用率（100 を超える場合あり） |
 | `claude.session_resets_at` | string \| null | 5時間枠のリセット時刻 (RFC3339, UTC) |
 | `claude.weekly_available` | bool | 週間枠がレスポンスに存在するか |
 | `claude.weekly_pct` | number | 7日枠の使用率 |
@@ -259,6 +264,10 @@ cargo test --locked
 - rate limit 状態の100%フォールバック
 - 429時の100%フォールバック
 - reset時刻の Unix epoch 秒 / RFC3339 パース
+- Claude 認証の優先順位、欠損と 0% の判別、モデル別の週間枠
+- Codex の週間枠のみの応答、枠順の入れ替え、範囲外のリセット時刻
+- 設定ファイルの読み込み、状態ファイルと出力内容の一致、出力停止との競合
+- ポップアップの高さと複数モニターでの配置
 
 ## 注意事項
 

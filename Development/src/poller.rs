@@ -1,11 +1,11 @@
-use crate::{credentials, storage};
+use crate::{credentials, settings, storage};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -18,6 +18,26 @@ pub struct ProviderUsage {
     /// Codexは一時的に5時間窓が返らないため、0%とは区別して保持する。
     pub session_available: bool,
     pub weekly_available: bool,
+}
+
+type Window = (f64, Option<DateTime<Utc>>);
+
+impl ProviderUsage {
+    fn from_windows(session: Option<Window>, weekly: Option<Window>) -> Result<Self, String> {
+        if session.is_none() && weekly.is_none() {
+            return Err("No valid usage windows".into());
+        }
+        let (session_pct, session_resets_at) = session.unwrap_or_default();
+        let (weekly_pct, weekly_resets_at) = weekly.unwrap_or_default();
+        Ok(Self {
+            session_pct,
+            session_resets_at,
+            weekly_pct,
+            weekly_resets_at,
+            session_available: session.is_some(),
+            weekly_available: weekly.is_some(),
+        })
+    }
 }
 
 impl Default for ProviderUsage {
@@ -33,7 +53,7 @@ impl Default for ProviderUsage {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone)]
 pub struct UsageInfo {
     pub claude: ProviderUsage,
     /// Claude のトークンが見つかり使用率取得が可能かどうか
@@ -70,13 +90,7 @@ impl Default for UsageInfo {
     }
 }
 
-pub type SharedUsageInfo = Arc<Mutex<UsageInfo>>;
-static STATUS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static EXTRA_ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
-
-pub fn create_shared_info() -> SharedUsageInfo {
-    Arc::new(Mutex::new(UsageInfo::default()))
-}
 
 fn write_log(message: &str) {
     static ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
@@ -129,64 +143,43 @@ fn limitchecker_user_agent() -> String {
     format!("LimitChecker/{}", env!("CARGO_PKG_VERSION"))
 }
 
-pub fn poll_once(shared: &SharedUsageInfo) {
-    let previous = shared.lock().unwrap().clone();
-    let client = match build_client() {
-        Ok(client) => client,
-        Err(error) => {
-            write_log(&format!("HTTP client initialization failed: {error}"));
-            write_status_file(&previous);
-            return;
-        }
-    };
-
-    // Claude: トークン種別を先に確認してから取得
-    let claude_auth = credentials::read_claude_auth();
-    let claude_configured = matches!(claude_auth, Some(credentials::ClaudeAuth::BearerToken(_)));
-    let claude = match claude_auth {
-        Some(credentials::ClaudeAuth::BearerToken(token)) => fetch_claude_usage(&client, &token)
-            .unwrap_or_else(|e| {
-                write_log(&format!("Claude usage failed: {}", e));
-                previous.claude.clone()
-            }),
-        Some(credentials::ClaudeAuth::Unsupported(reason)) => {
-            write_log(&format!("Claude usage skipped: {}", reason));
-            previous.claude.clone()
-        }
-        None => {
-            write_log("Claude usage skipped: no valid token found");
-            previous.claude.clone()
-        }
-    };
-
-    // Codex: トークンの有無を先に確認してから取得
-    let codex_token = credentials::read_codex_token();
-    let codex_configured = codex_token.is_some();
-    let codex = match codex_token {
-        Some(token) => fetch_codex_usage(&client, &token).unwrap_or_else(|e| {
-            write_log(&format!("Codex usage failed: {}", e));
-            previous.codex.clone()
-        }),
-        None => {
-            write_log("Codex usage skipped: no valid token found");
-            previous.codex.clone()
-        }
-    };
-
-    let snapshot = {
-        let mut info = shared.lock().unwrap();
-        info.claude = claude;
-        info.claude_configured = claude_configured;
-        info.codex = codex;
-        info.codex_configured = codex_configured;
-        info.clone()
-    };
-
-    write_status_file(&snapshot);
+pub fn poll_once(info: &mut UsageInfo) -> String {
+    match build_client() {
+        Ok(client) => refresh_usage(&client, info),
+        Err(error) => write_log(&format!("HTTP client initialization failed: {error}")),
+    }
+    publish_status(info)
 }
 
-/// UsageInfo を status.json 形式の文字列にシリアライズする
-pub fn build_status_json(info: &UsageInfo) -> String {
+fn refresh_usage(client: &reqwest::blocking::Client, info: &mut UsageInfo) {
+    let claude_auth = credentials::read_claude_auth();
+    info.claude_configured = matches!(claude_auth, Some(credentials::ClaudeAuth::BearerToken(_)));
+    match claude_auth {
+        Some(credentials::ClaudeAuth::BearerToken(token)) => {
+            match fetch_claude_usage(client, &token) {
+                Ok(usage) => info.claude = usage,
+                Err(error) => write_log(&format!("Claude usage failed: {error}")),
+            }
+        }
+        Some(credentials::ClaudeAuth::Unsupported(reason)) => {
+            write_log(&format!("Claude usage skipped: {reason}"))
+        }
+        None => write_log("Claude usage skipped: no valid token found"),
+    }
+
+    let codex_token = credentials::read_codex_token();
+    info.codex_configured = codex_token.is_some();
+    match codex_token {
+        Some(token) => match fetch_codex_usage(client, &token) {
+            Ok(usage) => info.codex = usage,
+            Err(error) => write_log(&format!("Codex usage failed: {error}")),
+        },
+        None => write_log("Codex usage skipped: no valid token found"),
+    }
+}
+
+/// --once の標準出力とファイルで同じ更新時刻・内容を使う。
+fn publish_status(info: &UsageInfo) -> String {
     let status = StatusFile {
         updated_at: chrono::Local::now().to_rfc3339(),
         schema_version: 2,
@@ -196,47 +189,52 @@ pub fn build_status_json(info: &UsageInfo) -> String {
         codex_configured: info.codex_configured,
         codex: &info.codex,
     };
-    serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string())
+    let json = serde_json::to_string_pretty(&status).expect("status is serializable");
+    write_status_file(&json);
+    json
 }
 
-/// ポーリング後に status.json をディスクへ書き出す。
-/// `STATUS_JSON_ENABLED` が false の場合は何もしない (ユーザー設定で出力OFF)。
-fn write_status_file(info: &UsageInfo) {
+fn status_lock() -> Result<storage::NamedLock, String> {
+    storage::NamedLock::acquire(r"Local\LimitChecker.Status", 5000)
+        .map_err(|e| format!("status.json: {e}"))
+}
+
+fn write_status_file(json: &str) {
     static ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
-    let _lock = STATUS_WRITE_LOCK.lock().unwrap();
     if !crate::STATUS_JSON_ENABLED.load(Ordering::SeqCst) {
-        write_log("status.json write skipped (disabled by user)");
         return;
     }
-    let result = storage::access(storage::STATUS, |path| {
-        storage::write_json(path, build_status_json(info).as_bytes())
-    });
-    match result {
-        Ok(()) => {
-            ERROR_REPORTED.store(false, Ordering::SeqCst);
-            write_log("status.json written");
+
+    let result = (|| {
+        let _lock = status_lock()?;
+        // --once の通信中に常駐側が出力を OFF にした場合も再作成しない。
+        if !settings::load()?.status_json_enabled {
+            return Ok(());
         }
-        Err(error) => {
-            if !ERROR_REPORTED.swap(true, Ordering::SeqCst) {
-                crate::report_background_storage_error(error);
-            }
+        storage::access(storage::STATUS, |path| {
+            storage::write_json(path, json.as_bytes())
+        })?;
+        write_log("status.json written");
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !ERROR_REPORTED.swap(true, Ordering::SeqCst) {
+            crate::report_background_storage_error(error);
         }
+    } else {
+        ERROR_REPORTED.store(false, Ordering::SeqCst);
     }
 }
 
 pub fn set_status_output(enabled: bool) -> Result<(), String> {
-    let _lock = STATUS_WRITE_LOCK.lock().unwrap();
     crate::STATUS_JSON_ENABLED.store(enabled, Ordering::SeqCst);
     if enabled {
         return Ok(());
     }
+    let _lock = status_lock()?;
     storage::access(storage::STATUS, |path| match fs::remove_file(path) {
-        Ok(()) => {
-            write_log("status.json removed");
-            Ok(())
-        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
+        result => result,
     })
 }
 
@@ -271,11 +269,6 @@ fn fetch_claude_oauth_usage(
     write_log(&format!("Claude OAuth usage API status: {}", status));
 
     if !status.is_success() {
-        let body_text = resp.text().unwrap_or_default();
-        write_log(&format!(
-            "Claude OAuth usage API HTTP {}: {}",
-            status, body_text
-        ));
         return Err(format!("OAuth usage API HTTP {}", status));
     }
 
@@ -283,7 +276,7 @@ fn fetch_claude_oauth_usage(
         .json::<serde_json::Value>()
         .map_err(|e| format!("OAuth usage API JSON parse failed: {}", e))?;
 
-    let parsed = parse_claude_oauth_usage(&usage);
+    let parsed = parse_claude_oauth_usage(&usage)?;
     write_log(&format!(
         "Claude OAuth usage fetched: 5h={:.1}%, weekly={:.1}%",
         parsed.session_pct, parsed.weekly_pct
@@ -292,67 +285,41 @@ fn fetch_claude_oauth_usage(
     Ok(parsed)
 }
 
-fn parse_claude_oauth_usage(usage: &serde_json::Value) -> ProviderUsage {
-    let session = usage.get("five_hour");
-    let weekly = best_claude_weekly_window(usage);
-
-    ProviderUsage {
-        session_pct: oauth_window_pct(session),
-        session_resets_at: oauth_window_reset(session),
-        weekly_pct: weekly.map_or(0.0, |(_, window)| oauth_window_pct(Some(window))),
-        weekly_resets_at: weekly.and_then(|(_, window)| oauth_window_reset(Some(window))),
-        session_available: true,
-        weekly_available: true,
-    }
+fn parse_claude_oauth_usage(usage: &serde_json::Value) -> Result<ProviderUsage, String> {
+    let window = |name: &str| {
+        let value = usage.get(name)?;
+        let pct = percent(value, &["utilization", "used_percent", "percent"])?;
+        let reset = ["resets_at", "reset_at", "resetAt"].iter().find_map(|key| {
+            let ts = value.get(key)?;
+            if let Some(secs) = ts.as_i64() {
+                DateTime::from_timestamp(secs, 0)
+            } else {
+                parse_timestamp(ts.as_str()?)
+            }
+        });
+        Some((pct, reset))
+    };
+    let weekly = window("seven_day").or_else(|| {
+        [
+            "seven_day_opus",
+            "seven_day_sonnet",
+            "seven_day_haiku",
+            "seven_day_oauth_apps",
+        ]
+        .into_iter()
+        .filter_map(window)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    });
+    ProviderUsage::from_windows(window("five_hour"), weekly)
 }
 
-fn best_claude_weekly_window(
-    usage: &serde_json::Value,
-) -> Option<(&'static str, &serde_json::Value)> {
-    if let Some(window) = usage.get("seven_day") {
-        return Some(("seven_day", window));
-    }
-
-    [
-        "seven_day_opus",
-        "seven_day_sonnet",
-        "seven_day_haiku",
-        "seven_day_oauth_apps",
-    ]
-    .into_iter()
-    .filter_map(|name| usage.get(name).map(|window| (name, window)))
-    .max_by(|(_, a), (_, b)| {
-        oauth_window_pct(Some(a))
-            .partial_cmp(&oauth_window_pct(Some(b)))
-            .unwrap_or(std::cmp::Ordering::Equal)
+fn percent(value: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| {
+        value
+            .get(key)?
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
     })
-}
-
-fn oauth_window_pct(window: Option<&serde_json::Value>) -> f64 {
-    window
-        .and_then(|v| {
-            v.get("utilization")
-                .or_else(|| v.get("used_percent"))
-                .or_else(|| v.get("percent"))
-        })
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
-        .max(0.0)
-}
-
-fn oauth_window_reset(window: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
-    let value = window.and_then(|v| {
-        v.get("resets_at")
-            .or_else(|| v.get("reset_at"))
-            .or_else(|| v.get("resetAt"))
-    })?;
-
-    if let Some(ts) = value.as_i64() {
-        return DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&Utc));
-    }
-
-    value.as_str().and_then(parse_timestamp)
 }
 
 fn fetch_claude_messages_usage(
@@ -377,48 +344,38 @@ fn fetch_claude_messages_usage(
         .map_err(|e| format!("Messages API request failed: {}", e))?;
 
     let status = resp.status();
-    let headers = resp.headers().clone();
     write_log(&format!("Claude Messages API status: {}", status));
 
     if !status.is_success() && status.as_u16() != 429 {
-        let body_text = resp.text().unwrap_or_default();
-        write_log(&format!(
-            "Claude Messages API HTTP {}: {}",
-            status, body_text
-        ));
         return Err(format!("Claude Messages API HTTP {}", status));
     }
 
-    let session_pct = unified_utilization_pct(
-        &headers,
-        "anthropic-ratelimit-unified-5h-utilization",
-        "anthropic-ratelimit-unified-5h-status",
-    )
-    .unwrap_or(if status.as_u16() == 429 { 100.0 } else { 0.0 });
-    let weekly_pct = unified_utilization_pct(
-        &headers,
-        "anthropic-ratelimit-unified-7d-utilization",
-        "anthropic-ratelimit-unified-7d-status",
-    )
-    .unwrap_or(if status.as_u16() == 429 { 100.0 } else { 0.0 });
-    let session_reset = timestamp_header(&headers, "anthropic-ratelimit-unified-5h-reset")
-        .or_else(|| timestamp_header(&headers, "anthropic-ratelimit-unified-reset"));
-    let weekly_reset = timestamp_header(&headers, "anthropic-ratelimit-unified-7d-reset")
-        .or_else(|| timestamp_header(&headers, "anthropic-ratelimit-unified-reset"));
+    parse_claude_headers(resp.headers(), status.as_u16())
+}
 
-    write_log(&format!(
-        "Claude usage fetched: 5h={:.1}%, weekly={:.1}%",
-        session_pct, weekly_pct
-    ));
-
-    Ok(ProviderUsage {
-        session_pct,
-        session_resets_at: session_reset,
-        weekly_pct,
-        weekly_resets_at: weekly_reset,
-        session_available: true,
-        weekly_available: true,
-    })
+fn parse_claude_headers(
+    headers: &reqwest::header::HeaderMap,
+    status: u16,
+) -> Result<ProviderUsage, String> {
+    let window = |utilization_key, status_key, reset_key| {
+        let pct = unified_utilization_pct(headers, utilization_key, status_key)
+            .or((status == 429).then_some(100.0))?;
+        let reset = timestamp_header(headers, reset_key)
+            .or_else(|| timestamp_header(headers, "anthropic-ratelimit-unified-reset"));
+        Some((pct, reset))
+    };
+    ProviderUsage::from_windows(
+        window(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "anthropic-ratelimit-unified-5h-status",
+            "anthropic-ratelimit-unified-5h-reset",
+        ),
+        window(
+            "anthropic-ratelimit-unified-7d-utilization",
+            "anthropic-ratelimit-unified-7d-status",
+            "anthropic-ratelimit-unified-7d-reset",
+        ),
+    )
 }
 
 fn fetch_codex_usage(
@@ -438,8 +395,6 @@ fn fetch_codex_usage(
     write_log(&format!("Codex usage API status: {}", status));
 
     if !status.is_success() {
-        let body_text = resp.text().unwrap_or_default();
-        write_log(&format!("Codex usage API HTTP {}: {}", status, body_text));
         return Err(format!("Codex usage API HTTP {}", status));
     }
 
@@ -447,23 +402,10 @@ fn fetch_codex_usage(
         .json::<serde_json::Value>()
         .map_err(|e| format!("Codex usage API JSON parse failed: {}", e))?;
 
-    let parsed = parse_codex_usage(&usage);
-
-    let account_name = usage
-        .get("email")
-        .or_else(|| usage.get("user_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("Codex")
-        .to_string();
-    let plan = usage
-        .get("plan_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Codex")
-        .to_string();
-
+    let parsed = parse_codex_usage(&usage)?;
     write_log(&format!(
-        "Codex usage fetched: 5h={:.1}%, weekly={:.1}%, account={}, plan={}",
-        parsed.session_pct, parsed.weekly_pct, account_name, plan
+        "Codex usage fetched: 5h={:.1}%, weekly={:.1}%",
+        parsed.session_pct, parsed.weekly_pct
     ));
 
     Ok(parsed)
@@ -474,54 +416,38 @@ const CODEX_WEEKLY_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 /// Codexの窓は、特別措置中にprimary/secondaryの割り当てが変わる。
 /// フィールド名ではなく実際の窓長で5時間/週間を判定し、旧形式にもフォールバックする。
-fn parse_codex_usage(usage: &serde_json::Value) -> ProviderUsage {
-    let primary = usage.pointer("/rate_limit/primary_window");
-    let secondary = usage.pointer("/rate_limit/secondary_window");
-    let windows = [primary, secondary];
-    let has_window_length = windows
+fn parse_codex_usage(usage: &serde_json::Value) -> Result<ProviderUsage, String> {
+    let windows = [
+        usage.pointer("/rate_limit/primary_window"),
+        usage.pointer("/rate_limit/secondary_window"),
+    ];
+    let legacy = !windows
         .iter()
-        .any(|window| codex_window_seconds(*window).is_some());
-
-    let session_window = windows
-        .iter()
-        .copied()
-        .find(|window| codex_window_seconds(*window) == Some(CODEX_FIVE_HOUR_SECONDS))
         .flatten()
-        .or_else(|| (!has_window_length).then_some(primary).flatten());
-    let weekly_window = windows
-        .iter()
-        .copied()
-        .find(|window| codex_window_seconds(*window) == Some(CODEX_WEEKLY_SECONDS))
-        .flatten()
-        .or_else(|| (!has_window_length).then_some(secondary).flatten());
-
-    ProviderUsage {
-        session_pct: codex_used_percent(session_window),
-        session_resets_at: parse_codex_reset(session_window),
-        weekly_pct: codex_used_percent(weekly_window),
-        weekly_resets_at: parse_codex_reset(weekly_window),
-        session_available: session_window.is_some(),
-        weekly_available: weekly_window.is_some(),
+        .any(|w| w.get("limit_window_seconds").is_some_and(|v| !v.is_null()));
+    let mut session = None;
+    let mut weekly = None;
+    for (index, window) in windows.into_iter().enumerate() {
+        let Some(value) = window else { continue };
+        let Some(pct) = percent(value, &["used_percent", "usedPercent"]) else {
+            continue;
+        };
+        let seconds = if legacy {
+            [CODEX_FIVE_HOUR_SECONDS, CODEX_WEEKLY_SECONDS][index]
+        } else {
+            let Some(seconds) = value.get("limit_window_seconds").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            seconds.round() as i64
+        };
+        let slot = match seconds {
+            CODEX_FIVE_HOUR_SECONDS => &mut session,
+            CODEX_WEEKLY_SECONDS => &mut weekly,
+            _ => continue,
+        };
+        slot.get_or_insert_with(|| (pct, parse_codex_reset(value)));
     }
-}
-
-fn codex_used_percent(window: Option<&serde_json::Value>) -> f64 {
-    window
-        .and_then(|v| v.get("used_percent").or_else(|| v.get("usedPercent")))
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
-        .max(0.0)
-}
-
-fn codex_window_seconds(window: Option<&serde_json::Value>) -> Option<i64> {
-    let value = window?.get("limit_window_seconds")?;
-    value.as_i64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .map(|v| v.round() as i64)
-    })
+    ProviderUsage::from_windows(session, weekly)
 }
 
 fn unified_utilization_pct(
@@ -547,12 +473,8 @@ fn unified_utilization_pct(
 }
 
 fn parse_unified_utilization_pct(raw: &str) -> Option<f64> {
-    let ratio = raw.trim().parse::<f64>().ok()?;
-    if ratio.is_finite() {
-        Some((ratio * 100.0).max(0.0))
-    } else {
-        None
-    }
+    let pct = raw.trim().parse::<f64>().ok()? * 100.0;
+    (pct.is_finite() && pct >= 0.0).then_some(pct)
 }
 
 fn is_exhausted_status(headers: &reqwest::header::HeaderMap, key: &str) -> bool {
@@ -573,7 +495,7 @@ fn timestamp_header(headers: &reqwest::header::HeaderMap, key: &str) -> Option<D
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let value = raw.trim();
     if let Ok(ts) = value.parse::<i64>() {
-        return DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&Utc));
+        return DateTime::from_timestamp(ts, 0);
     }
 
     DateTime::parse_from_rfc3339(value)
@@ -581,18 +503,14 @@ fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn parse_codex_reset(window: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
-    if let Some(ts) = window
-        .and_then(|v| v.get("reset_at"))
-        .and_then(|v| v.as_i64())
-    {
-        return DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&Utc));
-    }
-
+fn parse_codex_reset(window: &serde_json::Value) -> Option<DateTime<Utc>> {
     window
-        .and_then(|v| v.get("reset_after_seconds"))
-        .and_then(|v| v.as_i64())
-        .map(|seconds| Utc::now() + chrono::Duration::seconds(seconds))
+        .get("reset_at")
+        .and_then(|v| DateTime::from_timestamp(v.as_i64()?, 0))
+        .or_else(|| {
+            let seconds = window.get("reset_after_seconds")?.as_i64()?;
+            Utc::now().checked_add_signed(chrono::Duration::try_seconds(seconds)?)
+        })
 }
 
 pub fn format_reset_local(reset: &DateTime<Utc>) -> String {
@@ -637,6 +555,37 @@ mod tests {
     use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]
+    fn published_json_matches_file_and_obeys_a_concurrent_disable() {
+        let status = storage::access(storage::STATUS, |path| {
+            fs::create_dir(path.parent().unwrap())?;
+            Ok(path.to_path_buf())
+        })
+        .unwrap();
+        let mut info = UsageInfo::default();
+        let first = publish_status(&info);
+        assert_eq!(fs::read_to_string(&status).unwrap(), first);
+        info.codex.session_pct = 23.0;
+        let updated = publish_status(&info);
+        assert_ne!(first, updated);
+        assert_eq!(fs::read_to_string(&status).unwrap(), updated);
+
+        settings::save(&settings::Settings {
+            status_json_enabled: false,
+            ..settings::Settings::default()
+        })
+        .unwrap();
+        set_status_output(false).unwrap();
+        // 通信開始時点で ON だった別プロセスを模擬する。
+        set_status_output(true).unwrap();
+        let stdout = publish_status(&info);
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["codex"]["session_pct"], 23.0);
+        assert!(!status.exists());
+        fs::remove_file(status.with_file_name(storage::SETTINGS)).unwrap();
+        fs::remove_dir(status.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn parses_unified_utilization_as_ratio_even_above_one() {
         assert_eq!(parse_unified_utilization_pct("0.42"), Some(42.0));
         assert_eq!(parse_unified_utilization_pct("1.02"), Some(102.0));
@@ -663,14 +612,11 @@ mod tests {
     #[test]
     fn missing_unified_headers_on_429_are_treated_as_full_usage() {
         let headers = HeaderMap::new();
-        let pct = unified_utilization_pct(
-            &headers,
-            "anthropic-ratelimit-unified-5h-utilization",
-            "anthropic-ratelimit-unified-5h-status",
-        )
-        .unwrap_or(100.0);
-
-        assert_eq!(pct, 100.0);
+        let usage = parse_claude_headers(&headers, 429).unwrap();
+        assert_eq!(usage.session_pct, 100.0);
+        assert_eq!(usage.weekly_pct, 100.0);
+        assert!(parse_claude_headers(&headers, 200).is_err());
+        assert_eq!(parse_unified_utilization_pct("1e307"), None);
     }
 
     #[test]
@@ -692,7 +638,7 @@ mod tests {
             }
         });
 
-        let parsed = parse_claude_oauth_usage(&usage);
+        let parsed = parse_claude_oauth_usage(&usage).unwrap();
 
         assert_eq!(parsed.session_pct, 17.5);
         assert!(parsed.session_resets_at.is_some());
@@ -704,13 +650,49 @@ mod tests {
     fn picks_largest_split_weekly_claude_oauth_window() {
         let usage = serde_json::json!({
             "five_hour": { "utilization": 1.0 },
+            "seven_day": null,
             "seven_day_opus": { "utilization": 55.0, "resets_at": "2026-04-28T12:34:56Z" },
             "seven_day_sonnet": { "utilization": 72.0, "resets_at": "2026-04-29T12:34:56Z" }
         });
 
-        let parsed = parse_claude_oauth_usage(&usage);
+        let parsed = parse_claude_oauth_usage(&usage).unwrap();
 
         assert_eq!(parsed.weekly_pct, 72.0);
+    }
+
+    #[test]
+    fn invalid_oauth_usage_triggers_fallback_but_zero_is_valid() {
+        let missing = serde_json::json!({"five_hour": null, "seven_day": {"utilization":"?"}});
+        assert!(parse_claude_oauth_usage(&missing).is_err());
+        let usage = serde_json::json!({"seven_day": {"utilization":0}, "seven_day_opus":{"utilization":95}});
+        let parsed = parse_claude_oauth_usage(&usage).unwrap();
+        assert!(!parsed.session_available);
+        assert!(parsed.weekly_available);
+        assert_eq!(parsed.weekly_pct, 0.0);
+    }
+
+    #[test]
+    fn codex_distinguishes_null_legacy_windows_and_invalid_resets() {
+        let mut usage = serde_json::json!({"rate_limit": {
+            "primary_window": null,
+            "secondary_window": {"usedPercent":0, "reset_after_seconds":i64::MAX}
+        }});
+        let parsed = parse_codex_usage(&usage).unwrap();
+        assert!(!parsed.session_available);
+        assert!(parsed.weekly_available);
+        assert!(parsed.weekly_resets_at.is_none());
+        usage["rate_limit"]["secondary_window"] = serde_json::Value::Null;
+        assert!(parse_codex_usage(&usage).is_err());
+    }
+
+    #[test]
+    fn codex_maps_reversed_windows_by_duration() {
+        let usage = serde_json::json!({"rate_limit": {
+            "primary_window":{"limit_window_seconds":604800,"used_percent":93},
+            "secondary_window":{"limit_window_seconds":18000,"used_percent":3}
+        }});
+        let parsed = parse_codex_usage(&usage).unwrap();
+        assert_eq!((parsed.session_pct, parsed.weekly_pct), (3.0, 93.0));
     }
 
     #[test]
@@ -726,7 +708,7 @@ mod tests {
             }
         });
 
-        let parsed = parse_codex_usage(&usage);
+        let parsed = parse_codex_usage(&usage).unwrap();
 
         assert!(!parsed.session_available);
         assert_eq!(parsed.session_pct, 0.0);
@@ -753,7 +735,7 @@ mod tests {
             }
         });
 
-        let parsed = parse_codex_usage(&usage);
+        let parsed = parse_codex_usage(&usage).unwrap();
 
         assert!(parsed.session_available);
         assert_eq!(parsed.session_pct, 12.0);
